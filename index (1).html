@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Choir Room</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#14121c">
+<style>
+:root{--bg:#14121c;--card:#211e2e;--line:#363149;--ink:#f3f0fa;--dim:#a9a3bd;--acc:#f2b84b;--bad:#ff7b72;--ok:#6fd08c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;padding-bottom:84px}
+main{max-width:640px;margin:auto;padding:14px}
+h1{font-size:1.4rem;margin:4px 0 14px}h2{font-size:1.05rem;margin:22px 0 8px}
+a{color:var(--acc)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:13px;margin:10px 0}
+a.card{display:block;text-decoration:none;color:var(--ink)}
+.dim{color:var(--dim);font-size:.88rem}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.grow{flex:1;min-width:0}
+input,select,textarea{width:100%;background:#17151f;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:11px;font:inherit;margin:5px 0}
+input[type=range]{padding:0;accent-color:var(--acc)}
+input[type=checkbox]{width:auto}
+button,.btn{background:var(--line);color:var(--ink);border:0;border-radius:10px;padding:10px 14px;font:inherit;cursor:pointer;text-decoration:none;display:inline-block}
+button.go,.btn.go{background:var(--acc);color:#221800;font-weight:700}
+button.on{outline:2px solid var(--acc)}
+button.bad{color:var(--bad)}
+nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--line);display:flex}
+nav a{flex:1;text-align:center;padding:10px 0 14px;color:var(--dim);text-decoration:none;font-size:.82rem}
+nav a b{display:block;font-size:1.25rem}
+nav a.on{color:var(--acc)}
+summary{cursor:pointer;padding:6px 0;color:var(--acc)}
+#toast{position:fixed;left:12px;right:12px;bottom:92px;background:#000;border:1px solid var(--acc);border-radius:10px;padding:12px;display:none;z-index:9}
+.big{font-size:2.6rem;font-weight:700;text-align:center}
+.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+pre{white-space:pre-wrap;font:inherit;margin:0}
+</style>
+</head>
+<body>
+<main id="app">Loading…</main>
+<nav id="nav" hidden>
+  <a href="#songs"><b>♫</b>Songs</a><a href="#sessions"><b>📅</b>Sessions</a><a href="#chat"><b>💬</b>Choir</a><a href="#tools"><b>🎚</b>Tools</a><a href="#me"><b>👤</b>Me</a>
+</nav>
+<div id="toast" role="status"></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="config.js"></script>
+<script>
+const C = window.CHOIR || {}, $ = s => document.querySelector(s), app = $('#app');
+const PARTS = {S:'Soprano',A:'Alto',T:'Tenor',B:'Bass',Full:'Full choir',Backing:'Backing','?':'Not sure yet'};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const https = u => /^https:\/\//i.test(u || '') ? u : '';
+const when = d => new Date(d).toLocaleString([], {weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+let sb, me, cleanup = [], seq = 0;
+
+function toast(m){ const t=$('#toast'); t.textContent=m; t.style.display='block'; clearTimeout(t._h); t._h=setTimeout(()=>t.style.display='none',4000); }
+async function q(p){ const {data,error} = await p; if(error){ toast(error.message); throw error; } return data; }
+const lead = () => me && me.role !== 'member';
+const opts = (keys, sel) => keys.map(k=>`<option value="${k}" ${k===sel?'selected':''}>${PARTS[k]}</option>`).join('');
+function form(sel, fn){ const f=$(sel); if(!f) return; f.onsubmit = async e => { e.preventDefault(); const b=f.querySelector('[type=submit],button:not([type])'); if(b) b.disabled=true;
+  try{ await fn(Object.fromEntries(new FormData(f)), f); }catch(x){ toast(x.message||'Something went wrong'); } finally{ if(b) b.disabled=false; } }; }
+function click(sel, fn){ app.querySelectorAll(sel).forEach(el => el.onclick = async () => { try{ await fn(el.dataset, el); }catch(x){ toast(x.message||'Something went wrong'); } }); }
+
+/* ---------- start-up and sign in ---------- */
+async function boot(){
+  if(!C.url || !C.key){ app.innerHTML = '<h1>Almost there</h1><div class="card">Open <b>config.js</b> and paste your Supabase Project URL and public key, then reload this page.</div>'; return; }
+  if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+  sb = supabase.createClient(C.url, C.key);
+  const {data:{session}} = await sb.auth.getSession();
+  if(!session) return signIn();
+  const r = await sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle();
+  if(r.data){ me = r.data; try{localStorage.setItem('me', JSON.stringify(me))}catch(e){} }
+  else if(r.error){ try{ const m = JSON.parse(localStorage.getItem('me')); if(m && m.id===session.user.id) me=m; }catch(e){}
+    if(!me){ app.innerHTML='<div class="card">Cannot reach the choir server. Check your internet and reload.</div>'; return; } }
+  else return join();
+  $('#nav').hidden = false; route();
+}
+function signIn(){
+  app.innerHTML = `<h1>♫ ${esc(C.name)}</h1><form id="f" class="card">
+  <input name="email" type="email" placeholder="Email" required autocomplete="email">
+  <input name="password" type="password" placeholder="Password (6+ characters)" minlength="6" required autocomplete="current-password">
+  <div class="row"><button class="go" name="m" value="in">Sign in</button><button type="button" id="up">Create account</button></div></form>`;
+  const go = async (fn, v) => { const {data,error} = await sb.auth[fn]({email:v.email, password:v.password});
+    if(error) return toast(error.message); if(!data.session) return toast('Check your email to confirm, then sign in.'); boot(); };
+  form('#f', v => go('signInWithPassword', v));
+  $('#up').onclick = () => { const f=$('#f'); if(f.reportValidity()) go('signUp', Object.fromEntries(new FormData(f))); };
+}
+function join(){
+  app.innerHTML = `<h1>Join the choir</h1><form id="f" class="card">
+  <input name="name" placeholder="Your full name" maxlength="80" required>
+  <select name="voice">${opts(['?','S','A','T','B'])}</select>
+  <input name="code" placeholder="Choir code from your director" required autocapitalize="off">
+  <button class="go">Join</button> <button type="button" id="out">Sign out</button></form>`;
+  $('#out').onclick = async () => { await sb.auth.signOut(); boot(); };
+  form('#f', async v => { await q(sb.rpc('join_choir', v)); boot(); });
+}
+
+function route(){
+  if(!me) return;
+  cleanup.splice(0).forEach(f=>f()); seq++;
+  const [page, id] = (location.hash.slice(1) || 'songs').split('-on-');
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.hash === '#'+(page==='song'?'songs':page)));
+  scrollTo(0,0);
+  ({songs, song, sessions, chat, tools, me:profile}[page] || songs)(id);
+}
+addEventListener('hashchange', route);
+
+/* ---------- file cache: each recording is downloaded once per phone ---------- */
+async function getBlob(bucket, path){
+  const key = `/offline/${bucket}/${path}`; let cache;
+  try{ cache = await caches.open('choir-audio'); const hit = await cache.match(key); if(hit) return await hit.blob(); }catch(e){}
+  const blob = await q(sb.storage.from(bucket).download(path));
+  try{ await cache.put(key, new Response(blob, {headers:{'Content-Type':blob.type}})); }catch(e){}
+  return blob;
+}
+async function putFile(bucket, folder, file){
+  if(file.size > 50*1024*1024) throw new Error('File is over 50 MB. Use a shorter or smaller recording.');
+  const ext = (file.name?.split('.').pop() || (file.type.includes('mp4')?'m4a':'webm')).toLowerCase().replace(/[^a-z0-9]/g,'');
+  const path = `${folder}/${crypto.randomUUID()}.${ext}`;
+  await q(sb.storage.from(bucket).upload(path, file, {contentType: file.type || undefined}));
+  return path;
+}
+
+/* ---------- recorder ---------- */
+function recorder(el, onSave, guide){
+  el.innerHTML = `<div class="row"><button type="button" class="go">● Record</button><span class="dim">Wear earphones so only your voice is recorded.</span></div><div></div>`;
+  const btn = el.querySelector('button'), out = el.lastElementChild; let rec, stream, timer;
+  const stop = () => { if(rec?.state === 'recording') rec.stop(); stream?.getTracks().forEach(t=>t.stop()); clearInterval(timer); guide?.stop(); };
+  cleanup.push(stop);
+  btn.onclick = async () => {
+    if(rec?.state === 'recording') return stop();
+    try{ stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}); }
+    catch(e){ return toast('Allow microphone access in your browser settings.'); }
+    const type = ['audio/mp4','audio/webm;codecs=opus'].find(t=>MediaRecorder.isTypeSupported(t));
+    const chunks = []; rec = new MediaRecorder(stream, {mimeType:type, audioBitsPerSecond:96000});
+    rec.ondataavailable = e => chunks.push(e.data);
+    rec.onstop = () => {
+      btn.textContent = '● Record again';
+      const blob = new Blob(chunks, {type: rec.mimeType.split(';')[0]});
+      out.innerHTML = `<audio controls style="width:100%;margin-top:8px" src="${URL.createObjectURL(blob)}"></audio><button type="button" class="go">Save this recording</button>`;
+      out.querySelector('button').onclick = async ev => { ev.target.disabled = true; try{ await onSave(blob); }catch(x){ ev.target.disabled=false; toast(x.message); } };
+    };
+    rec.start(1000); guide?.start();
+    let s = 0; btn.textContent = '■ Stop (0s)'; timer = setInterval(()=>{ btn.textContent = `■ Stop (${++s}s)`; if(s>=600) stop(); }, 1000);
+  };
+}
+
+/* ---------- songs ---------- */
+async function songs(){
+  const my = seq, list = await q(sb.from('songs').select('*, tracks(part)').order('title'));
+  if(my !== seq) return;
+  app.innerHTML = `<h1>Songs</h1><input id="find" type="search" placeholder="Search songs">
+  ${lead()?`<details class="card"><summary>+ Add a song</summary><form id="f">
+    <input name="title" placeholder="Title" required><input name="composer" placeholder="Composer / arranger">
+    <label class="dim">Learn by<input name="due_date" type="date"></label><button class="go">Add song</button></form></details>`:''}
+  <div id="list">${list.map(s=>`<a class="card" data-s="${esc((s.title+' '+(s.composer||'')).toLowerCase())}" href="#song-on-${s.id}"><b>${esc(s.title)}</b>
+    <div class="dim">${esc(s.composer||'')} ${s.due_date?'· learn by '+esc(s.due_date):''}<br>${[...new Set(s.tracks.map(t=>PARTS[t.part]))].join(', ')||'No recordings yet'}</div></a>`).join('') || '<p class="dim">No songs yet.</p>'}</div>`;
+  $('#find').oninput = e => app.querySelectorAll('#list a').forEach(a => a.hidden = !a.dataset.s.includes(e.target.value.toLowerCase()));
+  form('#f', async v => { const s = await q(sb.from('songs').insert({...v, due_date:v.due_date||null}).select().single()); location.hash = 'song-on-'+s.id; });
+}
+
+async function song(id){
+  const my = seq;
+  const s = await q(sb.from('songs').select('*').eq('id',id).single());
+  const tracks = await q(sb.from('tracks').select('*').eq('song_id',id).order('created_at'));
+  const takes = await q(sb.from('takes').select('*, profiles(full_name, part)').eq('song_id',id).order('created_at',{ascending:false}));
+  const sheet = s.sheet_path ? (await sb.storage.from('library').createSignedUrl(s.sheet_path, 3600)).data?.signedUrl : null;
+  if(my !== seq) return;
+  app.innerHTML = `<a href="#songs">‹ Songs</a><h1>${esc(s.title)}</h1><div class="dim">${esc(s.composer||'')}</div>
+  <div class="row">${sheet?`<a class="btn" target="_blank" rel="noopener" href="${esc(sheet)}">📄 Sheet music</a>`:''}
+  ${https(s.video_url)?`<a class="btn" target="_blank" rel="noopener" href="${esc(s.video_url)}">▶ Video</a>`:''}</div>
+  <h2>Learn your part</h2><div id="player" class="card">${tracks.length?'<button class="go" id="load">Load recordings</button><div class="dim">Downloads once, then plays without using data.</div>':'<span class="dim">No master recordings yet.</span>'}</div>
+  ${s.notes?`<h2>Words and notes</h2><div class="card"><pre>${esc(s.notes)}</pre></div>`:''}
+  <h2>Sing it for your director</h2><div class="card"><input id="tnote" placeholder="Note (optional), e.g. verse 2"><div id="take"></div></div>
+  ${takes.map(t=>`<div class="card"><b>${esc(t.profiles?.full_name)}</b> <span class="dim">${PARTS[t.profiles?.part]||''} · ${when(t.created_at)}</span>
+    <div>${esc(t.note||'')}</div><button data-play="${esc(t.path)}">▶ Listen</button> <button class="bad" data-deltake="${t.id}" data-path="${esc(t.path)}">Delete</button>
+    ${t.feedback||t.rating?`<p>${'★'.repeat(t.rating||0)} ${esc(t.feedback||'')}</p>`:''}
+    ${lead()?`<form class="fb" data-id="${t.id}"><textarea name="feedback" placeholder="Feedback">${esc(t.feedback||'')}</textarea><select name="rating"><option value="">No stars</option>${[1,2,3,4,5].map(n=>`<option ${t.rating===n?'selected':''} value="${n}">${'★'.repeat(n)}</option>`).join('')}</select><button>Send feedback</button></form>`:''}</div>`).join('')}
+  ${lead()?`<h2>Director tools</h2>
+  <details class="card"><summary>+ Add a master voice</summary>
+    <select id="tpart">${opts(['S','A','T','B','Full','Backing'])}</select><input id="tlabel" placeholder="Label (optional), e.g. slow version">
+    ${tracks.length?`<label class="dim">Play while I record (keeps parts in time)<select id="guide"><option value="">Nothing</option>${tracks.map(t=>`<option value="${t.id}">${PARTS[t.part]} ${esc(t.label||'')}</option>`).join('')}</select></label>`:''}
+    <div id="master"></div><p class="dim">Or upload a recording already on your phone:</p><input id="upl" type="file" accept="audio/*,video/*"></details>
+  <details class="card"><summary>Edit song, sheet music, words</summary><form id="edit">
+    <input name="title" value="${esc(s.title)}" required><input name="composer" value="${esc(s.composer||'')}" placeholder="Composer">
+    <input name="video_url" type="url" value="${esc(s.video_url||'')}" placeholder="Video link (https://…)">
+    <textarea name="notes" rows="8" placeholder="Words, breathing, pronunciation">${esc(s.notes||'')}</textarea>
+    <label class="dim">Learn by<input name="due_date" type="date" value="${esc(s.due_date||'')}"></label>
+    <label class="dim">Sheet music (PDF or photo)<input id="sheet" type="file" accept="application/pdf,image/*"></label>
+    <button class="go">Save</button> <button type="button" class="bad" data-delsong="1">Delete song</button></form></details>`:''}`;
+
+  if($('#load')) $('#load').onclick = () => player($('#player'), tracks, id, my).catch(e=>{toast(e.message); $('#player').textContent='Could not load. Reopen the song to try again.';});
+  recorder($('#take'), async blob => { const path = await putFile('takes', me.id, blob);
+    await q(sb.from('takes').insert({song_id:id, path, note:$('#tnote').value})); toast('Sent to your director'); route(); });
+  click('[data-play]', async (d,el) => { const a = new Audio(URL.createObjectURL(await getBlob('takes', d.play))); a.controls = true; a.style.width='100%'; el.replaceWith(a); cleanup.push(()=>a.pause()); a.play().catch(()=>{}); });
+  click('[data-deltake]', async d => { if(!confirm('Delete this recording?')) return; await q(sb.from('takes').delete().eq('id',d.deltake)); await sb.storage.from('takes').remove([d.path]); route(); });
+  if(!lead()) return;
+  app.querySelectorAll('.fb').forEach(f => f.onsubmit = async e => { e.preventDefault(); const v = Object.fromEntries(new FormData(f));
+    await q(sb.from('takes').update({feedback:v.feedback, rating:v.rating?+v.rating:null}).eq('id',f.dataset.id)); toast('Feedback sent'); });
+  const saveMaster = async file => { const path = await putFile('library', id, file);
+    await q(sb.from('tracks').insert({song_id:id, part:$('#tpart').value, label:$('#tlabel').value, path})); toast('Master voice saved'); route(); };
+  let g = null;
+  if($('#guide')) $('#guide').onchange = async e => { g?.pause(); g = null; const t = tracks.find(x=>x.id===e.target.value); if(t){ g = new Audio(URL.createObjectURL(await getBlob('library', t.path))); toast('Guide ready'); } };
+  cleanup.push(()=>g?.pause());
+  recorder($('#master'), saveMaster, {start:()=>{ if(g){ g.currentTime=0; g.play(); } }, stop:()=>g?.pause()});
+  $('#upl').onchange = e => { const f = e.target.files[0]; if(f){ toast('Uploading…'); saveMaster(f).catch(x=>toast(x.message)); } };
+  form('#edit', async v => { const f = $('#sheet').files[0];
+    if(f) v.sheet_path = await putFile('library', id, f);
+    await q(sb.from('songs').update({...v, due_date:v.due_date||null}).eq('id',id));
+    if(f && s.sheet_path) await sb.storage.from('library').remove([s.sheet_path]); route(); });
+  click('[data-delsong]', async () => { if(!confirm('Delete this song and all its recordings?')) return;
+    const lib = [...tracks.map(t=>t.path), s.sheet_path].filter(Boolean);
+    if(lib.length) await sb.storage.from('library').remove(lib);
+    if(takes.length) await sb.storage.from('takes').remove(takes.map(t=>t.path));
+    await q(sb.from('songs').delete().eq('id',id)); location.hash='songs'; });
+}
+
+/* ---------- multi-part player ---------- */
+async function player(box, tracks, songId, my){
+  box.textContent = 'Loading recordings…';
+  const AC = window.AudioContext || window.webkitAudioContext, ctx = new AC();
+  const ch = [];
+  for(const t of tracks){
+    const a = new Audio(URL.createObjectURL(await getBlob('library', t.path))); a.preload='auto';
+    const gain = ctx.createGain(); ctx.createMediaElementSource(a).connect(gain).connect(ctx.destination);
+    ch.push({t, a, gain, vol:1, mute:false});
+  }
+  if(my !== seq){ ctx.close(); return; }
+  let playing=false, pos=0, last=0, rate=1, A=null, B=null, heard=0;
+  box.innerHTML = `<div class="row"><button class="go" id="pp">▶ Play</button><button id="back">↺ 5s</button><span id="time" class="dim">0:00</span></div>
+  <input id="seek" type="range" min="0" max="1" step="0.1" value="0" aria-label="Position">
+  <div class="row"><button data-mix="all">Everyone</button><button data-mix="mine">Only my part</button><button data-mix="loud">My part loud</button></div>
+  <div class="row" style="margin-top:8px"><span class="dim">Speed</span>${[0.6,0.75,0.9,1].map(r=>`<button data-rate="${r}" class="${r===1?'on':''}">${r*100}%</button>`).join('')}</div>
+  <div class="row" style="margin-top:8px"><button id="a">Loop start</button><button id="b">Loop end</button><button id="clr">Clear loop</button></div>
+  ${ch.map((c,i)=>`<div style="margin-top:12px"><div class="row"><b class="grow">${PARTS[c.t.part]} <span class="dim">${esc(c.t.label||'')}</span></b><button data-mute="${i}">Mute</button><button data-solo="${i}">Solo</button></div>
+    <input type="range" min="0" max="1.5" step="0.05" value="1" data-vol="${i}" aria-label="Volume">
+    ${lead()?`<div class="row dim">Timing ${c.t.offset_ms} ms <button data-nudge="${i}" data-by="-100">Later</button><button data-nudge="${i}" data-by="100">Earlier</button><button class="bad" data-deltrack="${i}">Delete</button></div>`:''}</div>`).join('')}`;
+  const $b = s => box.querySelector(s);
+  const dur = () => Math.max(...ch.map(c => isFinite(c.a.duration) ? c.a.duration - c.t.offset_ms/1000 : 0), 0) || 600;
+  const mmss = s => `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+  const apply = () => ch.forEach((c,i)=>{ c.gain.gain.value = c.mute?0:c.vol; box.querySelector(`[data-vol="${i}"]`).value=c.vol; box.querySelector(`[data-mute="${i}"]`).classList.toggle('on',c.mute); });
+  // Keeps every part on the shared clock "pos"
+  const sync = force => ch.forEach(c => {
+    const want = pos + c.t.offset_ms/1000, a = c.a, over = isFinite(a.duration) && want >= a.duration;
+    a.playbackRate = rate;
+    if(want < 0 || over){ a.pause(); return; }
+    if(force || Math.abs(a.currentTime - want) > 0.12) a.currentTime = want;
+    if(playing && a.paused) a.play().catch(()=>{});
+    if(!playing) a.pause();
+  });
+  const log = () => { const s = Math.round(heard); if(s>=10){ heard=0; sb.from('practice').insert({song_id:songId, seconds:Math.min(s,7200)}).then(()=>{}); } };
+  const set = p => { playing = p; ctx.resume(); last = performance.now(); $b('#pp').textContent = p?'❚❚ Pause':'▶ Play'; sync(true); if(!p) log(); };
+  const tick = setInterval(() => {
+    if(!playing) return;
+    const now = performance.now(), dt = (now-last)/1000; last = now; pos += dt*rate; heard += dt;
+    if(B!==null && pos>=B){ pos=A||0; sync(true); }
+    if(pos >= dur()){ set(false); pos=0; } else sync(false);
+    $b('#seek').max = dur(); $b('#seek').value = pos; $b('#time').textContent = mmss(pos)+' / '+mmss(dur());
+  }, 200);
+  cleanup.push(()=>{ clearInterval(tick); playing=false; ch.forEach(c=>c.a.pause()); log(); ctx.close(); });
+  $b('#pp').onclick = () => set(!playing);
+  $b('#back').onclick = () => { pos = Math.max(0,pos-5); sync(true); };
+  $b('#seek').oninput = e => { pos = +e.target.value; $b('#time').textContent = mmss(pos); sync(true); };
+  $b('#a').onclick = () => { A = pos; if(B!==null && B<=A) B=null; toast('Loop starts at '+mmss(A)); };
+  $b('#b').onclick = () => { if(pos <= (A||0)+1) return toast('Play a bit further first'); B = pos; toast('Looping'); };
+  $b('#clr').onclick = () => { A=B=null; toast('Loop cleared'); };
+  box.querySelectorAll('[data-rate]').forEach(el => el.onclick = () => { rate=+el.dataset.rate; box.querySelectorAll('[data-rate]').forEach(x=>x.classList.toggle('on',x===el)); sync(false); });
+  box.querySelectorAll('[data-mix]').forEach(el => el.onclick = () => { const m = el.dataset.mix;
+    if(m!=='all' && !ch.some(c=>c.t.part===me.part)) return toast('No recording for your voice part yet. Set your part under "Me".');
+    ch.forEach(c => { const mine = c.t.part===me.part; c.mute = m==='mine' && !mine; c.vol = m==='loud' ? (mine?1.5:0.35) : 1; }); apply(); });
+  box.querySelectorAll('[data-vol]').forEach(el => el.oninput = () => { const c=ch[el.dataset.vol]; c.vol=+el.value; c.mute=false; apply(); });
+  box.querySelectorAll('[data-mute]').forEach(el => el.onclick = () => { const c=ch[el.dataset.mute]; c.mute=!c.mute; apply(); });
+  box.querySelectorAll('[data-solo]').forEach(el => el.onclick = () => { ch.forEach((c,i)=>c.mute = i!=el.dataset.solo); apply(); });
+  box.querySelectorAll('[data-nudge]').forEach(el => el.onclick = async () => { const c=ch[el.dataset.nudge]; c.t.offset_ms += +el.dataset.by;
+    await q(sb.from('tracks').update({offset_ms:c.t.offset_ms}).eq('id',c.t.id)); el.parentNode.firstChild.textContent=`Timing ${c.t.offset_ms} ms `; sync(true); });
+  box.querySelectorAll('[data-deltrack]').forEach(el => el.onclick = async () => { const c=ch[el.dataset.deltrack]; if(!confirm('Delete this master recording?')) return;
+    await q(sb.from('tracks').delete().eq('id',c.t.id)); await sb.storage.from('library').remove([c.t.path]); route(); });
+  apply();
+}
+
+/* ---------- sessions: rehearsals, live calls, attendance ---------- */
+async function sessions(){
+  const my = seq, since = new Date(Date.now()-14*864e5).toISOString();
+  const ev = await q(sb.from('events').select('*, rsvps(user_id,answer), attendance(user_id)').gte('starts_at',since).order('starts_at'));
+  const people = lead() ? await q(sb.from('profiles').select('*').order('part').order('full_name')) : [];
+  if(my !== seq) return;
+  app.innerHTML = `<h1>Sessions</h1>
+  ${lead()?`<div class="row"><button class="go" id="now">🎥 Start a live session now</button></div>
+  <details class="card"><summary>+ Schedule a session</summary><form id="f">
+    <input name="title" placeholder="Title, e.g. Sunday rehearsal" required><input name="starts_at" type="datetime-local" required>
+    <select name="kind"><option value="rehearsal">Rehearsal (in person)</option><option value="online">Live online session</option><option value="performance">Performance</option></select>
+    <input name="place" placeholder="Place"><input name="link" type="url" placeholder="Own Meet / Zoom link (optional)">
+    <textarea name="notes" placeholder="What to prepare"></textarea><button class="go">Schedule</button></form></details>`:''}
+  ${ev.map(e=>{ const mine = e.rsvps.find(r=>r.user_id===me.id)?.answer, n = a => e.rsvps.filter(r=>r.answer===a).length;
+    const link = https(e.link) || (e.kind==='online' ? 'https://meet.jit.si/ChoirRoom-'+e.id.replace(/-/g,'') : '');
+    return `<div class="card"><b>${esc(e.title)}</b><div class="dim">${when(e.starts_at)} ${esc(e.place||'')}</div><div>${esc(e.notes||'')}</div>
+    ${link?`<div class="row"><a class="btn go" target="_blank" rel="noopener" href="${esc(link)}">🎥 Join video</a>${https(e.link)?'':`<a class="btn" target="_blank" rel="noopener" href="${esc(link)}#config.startAudioOnly=true&config.startWithVideoMuted=true">🎧 Audio only</a>`}</div>`:''}
+    <div class="row" style="margin-top:8px">${[['yes','Coming'],['maybe','Maybe'],['no','Can\'t']].map(([v,l])=>`<button data-e="${e.id}" data-r="${v}" class="${mine===v?'on':''}">${l}</button>`).join('')}</div>
+    <div class="dim">${n('yes')} coming · ${n('maybe')} maybe · ${n('no')} can't</div>
+    ${lead()?`<details><summary>Attendance (${e.attendance.length}/${people.length})</summary>${people.map(p=>`<label class="row"><input type="checkbox" data-att="${e.id}" value="${p.id}" ${e.attendance.some(a=>a.user_id===p.id)?'checked':''}> ${esc(p.full_name)} <span class="dim">${PARTS[p.part]}</span></label>`).join('')}</details>
+    <button class="bad" data-del="${e.id}">Delete</button>`:''}</div>`; }).join('') || '<p class="dim">Nothing scheduled.</p>'}`;
+  click('[data-r]', async d => { await q(sb.from('rsvps').upsert({event_id:d.e, user_id:me.id, answer:d.r})); route(); });
+  click('[data-del]', async d => { if(!confirm('Delete this session?')) return; await q(sb.from('events').delete().eq('id',d.del)); route(); });
+  app.querySelectorAll('[data-att]').forEach(c => c.onchange = async () => {
+    await q(c.checked ? sb.from('attendance').upsert({event_id:c.dataset.att, user_id:c.value}) : sb.from('attendance').delete().eq('event_id',c.dataset.att).eq('user_id',c.value)); });
+  if($('#now')) $('#now').onclick = async () => { await q(sb.from('events').insert({title:'Live session', kind:'online', starts_at:new Date().toISOString()})); route(); toast('Created. Tap Join video.'); };
+  form('#f', async v => { await q(sb.from('events').insert({...v, starts_at:new Date(v.starts_at).toISOString()})); route(); });
+}
+
+/* ---------- choir wall ---------- */
+async function chat(){
+  const my = seq;
+  app.innerHTML = `<h1>Choir wall</h1><form id="f" class="card"><textarea name="body" placeholder="Message the choir" maxlength="1000" required></textarea>
+  ${lead()?'<label class="row dim"><input type="checkbox" name="pinned"> Pin as announcement</label>':''}<button class="go">Send</button></form><div id="msgs"></div>`;
+  const load = async () => {
+    const {data} = await sb.from('messages').select('*, profiles(full_name)').order('pinned',{ascending:false}).order('created_at',{ascending:false}).limit(80);
+    if(my !== seq || !data) return;
+    $('#msgs').innerHTML = data.map(m=>`<div class="card">${m.pinned?'📌 ':''}<b>${esc(m.profiles?.full_name)}</b> <span class="dim">${when(m.created_at)}</span><pre>${esc(m.body)}</pre>${m.user_id===me.id||lead()?`<button class="bad" data-del="${m.id}">Delete</button>`:''}</div>`).join('');
+    click('#msgs [data-del]', async d => { await q(sb.from('messages').delete().eq('id',d.del)); load(); });
+  };
+  form('#f', async (v,f) => { await q(sb.from('messages').insert({body:v.body, pinned:!!v.pinned})); f.reset(); load(); });
+  load(); const h = setInterval(load, 20000); cleanup.push(()=>clearInterval(h));
+}
+
+/* ---------- pitch pipe, warm-ups, metronome, tuner ---------- */
+function tools(){
+  const N = ['C','C#','D','Eb','E','F','F#','G','Ab','A','Bb','B'], ctx = new (window.AudioContext||window.webkitAudioContext)();
+  const hz = m => 440*2**((m-69)/12);
+  const tone = (m, at, len) => { const o=ctx.createOscillator(), g=ctx.createGain(); o.type='triangle'; o.frequency.value=hz(m);
+    g.gain.setValueAtTime(0.001,at); g.gain.linearRampToValueAtTime(0.4,at+0.03); g.gain.exponentialRampToValueAtTime(0.001,at+len);
+    o.connect(g).connect(ctx.destination); o.start(at); o.stop(at+len); return o; };
+  app.innerHTML = `<h1>Tools</h1>
+  <div class="card"><h2>Pitch pipe</h2><select id="oct"><option value="48">Low (C3)</option><option value="60" selected>Middle (C4)</option><option value="72">High (C5)</option></select><div class="keys">${N.map((n,i)=>`<button data-n="${i}">${n}</button>`).join('')}</div></div>
+  <div class="card"><h2>Vocal warm-ups</h2><select id="pat"><option value="0,2,4,5,7,5,4,2,0">Five-note scale</option><option value="0,4,7,12,7,4,0">Arpeggio</option><option value="0,2,4,5,7,9,11,12,11,9,7,5,4,2,0">Full scale</option><option value="7,5,4,2,0">Descending sighs</option></select>
+    <select id="start"><option value="48">Start low (Bass / Alto)</option><option value="55">Start at G3</option><option value="60">Start at middle C (Soprano / Tenor)</option></select>
+    <div class="row"><button class="go" id="warm">▶ Start</button><button id="halt">■ Stop</button></div><div class="dim">Climbs one semitone each round, 8 rounds.</div></div>
+  <div class="card"><h2>Metronome</h2><div class="big" id="bpmv">80</div><input id="bpm" type="range" min="40" max="208" value="80"><button class="go" id="met">▶ Start</button></div>
+  <div class="card"><h2>Tuner</h2><div class="big" id="note">–</div><div class="dim" id="cents" style="text-align:center">Sing one steady note</div><button class="go" id="tun">🎙 Start</button></div>`;
+  let warm=[], met, raf, stream;
+  const stopWarm = () => { warm.forEach(o=>{try{o.stop()}catch(e){}}); warm=[]; };
+  const stopTuner = () => { cancelAnimationFrame(raf); stream?.getTracks().forEach(t=>t.stop()); stream=null; };
+  cleanup.push(()=>{ stopWarm(); clearInterval(met); stopTuner(); ctx.close(); });
+  click('[data-n]', d => { ctx.resume(); tone(+$('#oct').value + +d.n, ctx.currentTime, 2.5); });
+  $('#warm').onclick = () => { ctx.resume(); stopWarm(); let at = ctx.currentTime+0.1; const p=$('#pat').value.split(',').map(Number), base=+$('#start').value;
+    for(let r=0;r<8;r++){ p.forEach(n=>{ warm.push(tone(base+r+n, at, 0.55)); at+=0.5; }); at+=1; } };
+  $('#halt').onclick = stopWarm;
+  $('#bpm').oninput = e => { $('#bpmv').textContent = e.target.value; if(met){ clearInterval(met); met=null; $('#met').click(); } };
+  $('#met').onclick = () => { if(met){ clearInterval(met); met=null; $('#met').textContent='▶ Start'; return; } ctx.resume();
+    met = setInterval(()=>tone(96, ctx.currentTime, 0.06), 60000/+$('#bpm').value); $('#met').textContent='■ Stop'; };
+  $('#tun').onclick = async () => {
+    if(stream){ stopTuner(); $('#tun').textContent='🎙 Start'; return; }
+    try{ stream = await navigator.mediaDevices.getUserMedia({audio:true}); }catch(e){ return toast('Microphone not allowed'); }
+    ctx.resume(); const an = ctx.createAnalyser(); an.fftSize=4096; ctx.createMediaStreamSource(stream).connect(an);
+    const buf = new Float32Array(an.fftSize); let t0=0; $('#tun').textContent='■ Stop';
+    const loop = t => { raf = requestAnimationFrame(loop); if(t-t0<120) return; t0=t; an.getFloatTimeDomainData(buf);
+      const f = detect(buf, ctx.sampleRate); if(!f) return; const m = 69+12*Math.log2(f/440), r = Math.round(m), c = Math.round((m-r)*100);
+      $('#note').textContent = N[((r%12)+12)%12] + (Math.floor(r/12)-1); $('#cents').textContent = Math.abs(c)<10 ? 'In tune ✓' : c>0 ? `${c} cents sharp` : `${-c} cents flat`; };
+    raf = requestAnimationFrame(loop);
+  };
+}
+function detect(b, sr){
+  const n = 2048; let rms=0; for(let i=0;i<n;i++) rms+=b[i]*b[i]; if(Math.sqrt(rms/n)<0.01) return 0;
+  const min=Math.floor(sr/1100), max=Math.min(Math.floor(sr/65), b.length-n), c=[];
+  for(let l=1;l<=max;l++){ let x=0,e=0; for(let i=0;i<n;i++){ x+=b[i]*b[i+l]; e+=b[i]*b[i]+b[i+l]*b[i+l]; } c[l]=2*x/e; }
+  let best=0; for(let l=min;l<=max;l++) if(c[l]>best) best=c[l]; if(best<0.6) return 0;
+  let l=1; while(l<max && c[l]>0) l++; l=Math.max(l,min);   // skip the peak at zero lag
+  while(l<max && !(c[l]>0.85*best)) l++; while(l<max && c[l+1]>c[l]) l++;
+  const y1=c[l-1]??c[l], y2=c[l], y3=c[l+1]??c[l], d=y1-2*y2+y3;
+  return sr/(l + (d ? 0.5*(y1-y3)/d : 0));
+}
+
+/* ---------- me + director dashboard ---------- */
+async function profile(){
+  const my = seq, since = new Date(Date.now()-7*864e5).toISOString();
+  const logs = await q(sb.from('practice').select('user_id,seconds').gte('created_at',since).limit(5000));
+  const people = lead() ? await q(sb.from('profiles').select('*').order('part').order('full_name')) : [];
+  const code = lead() ? await q(sb.rpc('get_join_code')) : '';
+  const waiting = lead() ? await q(sb.from('takes').select('id,song_id,songs(title),profiles(full_name)').is('feedback',null).is('rating',null).order('created_at').limit(50)) : [];
+  if(my !== seq) return;
+  const mins = id => Math.round(logs.filter(l=>l.user_id===id).reduce((a,l)=>a+l.seconds,0)/60), dir = me.role==='director';
+  app.innerHTML = `<h1>${esc(me.full_name)}</h1><div class="card"><div class="big">${mins(me.id)} min</div><div class="dim" style="text-align:center">practised in the last 7 days</div></div>
+  <form id="f" class="card"><input name="full_name" value="${esc(me.full_name)}" required><select name="part">${opts(['?','S','A','T','B'],me.part)}</select><button class="go">Save</button></form>
+  ${lead()?`<h2>Waiting for your feedback (${waiting.length})</h2>${waiting.map(w=>`<a class="card" href="#song-on-${w.song_id}">${esc(w.profiles?.full_name)} · ${esc(w.songs?.title)}</a>`).join('')}
+  <h2>Choir code</h2><div class="card"><b>${esc(code)}</b>${dir?'<form id="code"><input name="code" placeholder="New code (6+ characters)" minlength="6" required><button>Change code</button></form>':''}</div>
+  <h2>Members (${people.length})</h2>${people.map(p=>`<div class="card"><b>${esc(p.full_name)}</b> <span class="dim">${PARTS[p.part]} · ${p.role} · ${mins(p.id)} min this week</span>
+    ${dir&&p.id!==me.id?`<div class="row"><button data-role="${p.role==='member'?'leader':'member'}" data-id="${p.id}">${p.role==='member'?'Make section leader':'Make ordinary member'}</button><button class="bad" data-rm="${p.id}">Remove</button></div>`:''}</div>`).join('')}`:''}
+  <p><button id="out">Sign out</button></p>`;
+  form('#f', async v => { await q(sb.from('profiles').update(v).eq('id',me.id)); Object.assign(me,v); toast('Saved'); route(); });
+  form('#code', async v => { await q(sb.rpc('set_join_code',v)); route(); });
+  click('[data-role]', async d => { await q(sb.rpc('set_role',{member:d.id, new_role:d.role})); route(); });
+  click('[data-rm]', async d => { if(!confirm('Remove this member? Also change the choir code so they cannot rejoin.')) return; await q(sb.from('profiles').delete().eq('id',d.rm)); route(); });
+  $('#out').onclick = async () => { await sb.auth.signOut(); try{ localStorage.removeItem('me'); await caches.delete('choir-audio'); }catch(e){} location.hash=''; location.reload(); };
+}
+
+boot().catch(e => { app.textContent = 'Something went wrong: ' + e.message; });
+</script>
+</body>
+</html>
